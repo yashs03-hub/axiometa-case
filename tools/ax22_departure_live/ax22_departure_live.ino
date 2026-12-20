@@ -20,7 +20,12 @@
 //   * The ring comes from GET /stations at boot, so adding a station to the
 //     server's ring needs no reflash either.
 //
-// Server:  rtt serve --host <lan-ip> --port 8765   (in the rtt-cli repo)
+// Two modes. A SHORT press refreshes; a LONG press (>=600ms) switches between
+// rail departures and aircraft overhead. A hidden control nobody can find is a
+// control nobody uses, so the footer always names what a hold will do.
+// In sky mode the knob changes search radius rather than going dead.
+//
+// Server:  rtt serve --host <lan-ip> --port 8765 --sky   (in the rtt-cli repo)
 // Design:  rtt-cli:docs/superpowers/specs/2026-12-19-rtt-departure-board-proxy-design.md
 //
 // PIN MAPPING -- empirically established, not guessed. The AX22 convention is
@@ -57,6 +62,12 @@ static const int N_DEP = 4;
 static const int COL_T = 0, COL_E = 6, COL_D = 14, COL_P = 24;
 
 static const int MAX_RING = 32;
+static const uint32_t LONG_PRESS_MS = 600;  // hold this long to switch mode
+
+// Must match RADII_KM in rtt/board.py; the server snaps anything else to the
+// nearest of these, so sending an unlisted value silently changes the radius.
+static const int RADII[] = { 20, 40, 80, 160 };
+static const int N_RADII = sizeof(RADII) / sizeof(RADII[0]);
 static const uint32_t HTTP_TIMEOUT_MS = 6000;
 static const uint32_t SETTLE_MS = 400;      // knob must rest before we fetch
 
@@ -79,6 +90,15 @@ static int  nextRefresh = 120;
 static bool haveBoard = false;
 static char lastError[28] = "";
 
+enum Mode { MODE_RAIL, MODE_SKY };
+static Mode mode = MODE_RAIL;
+static int radiusIdx = 1;            // 40 km
+
+struct Ac { char cs[10]; char fl[8]; char kt[8]; char tr[4]; };
+static Ac acs[N_DEP];
+static int acCount = 0;
+static int skyCredits = -1;
+
 static int idx = 0;
 
 // ---- quadrature ---------------------------------------------------------
@@ -88,18 +108,32 @@ static const int8_t QTAB[16] = { 0,-1,+1,0, +1,0,0,-1, -1,0,0,+1, 0,+1,-1,0 };
 static volatile int32_t qAccum = 0;
 static volatile uint8_t qPrev = 0;
 static volatile uint32_t swLast = 0;
-static volatile bool swPressed = false;
+static volatile uint32_t swDownAt = 0;
+static volatile bool swShort = false;
+static volatile bool swLong = false;
 
 void IRAM_ATTR onQuad() {
   uint8_t s = (digitalRead(ENC_A) << 1) | digitalRead(ENC_B);
   qAccum += QTAB[(qPrev << 2) | s];
   qPrev = s;
 }
+// Both edges matter now: the falling edge starts the clock, the rising edge
+// decides whether it was a tap or a hold. Reading only the press (as the
+// earlier sketches do) cannot distinguish the two at all.
 void IRAM_ATTR onSwitch() {
   uint32_t n = millis();
-  if (n - swLast < 40) return;
-  swLast = n;
-  if (digitalRead(ENC_SW) == LOW) swPressed = true;
+  if (digitalRead(ENC_SW) == LOW) {
+    if (n - swLast < 40) return;              // debounce the press
+    swLast = n;
+    swDownAt = n;
+  } else {
+    if (swDownAt == 0) return;                // release without a clean press
+    uint32_t held = n - swDownAt;
+    swDownAt = 0;
+    if (held < 40) return;                    // contact bounce, not a tap
+    if (held >= LONG_PRESS_MS) swLong = true;
+    else                      swShort = true;
+  }
 }
 
 // ---- drawing ------------------------------------------------------------
@@ -125,7 +159,57 @@ static uint16_t statusColour(const Dep &d) {
   return isClock ? ST77XX_ORANGE : ST77XX_GREEN;
 }
 
-static void draw() {
+static void drawFooter() {
+  char foot[32];
+  if (lastError[0]) {
+    at(0, 64, lastError, ST77XX_RED);
+  } else if (boardStale) {
+    snprintf(foot, sizeof foot, "STALE %ds old", boardAge);
+    at(0, 64, foot, ST77XX_MAGENTA);
+  } else {
+    snprintf(foot, sizeof foot, "%s  +%ds", boardAt, boardAge);
+    at(0, 64, foot, ST77XX_GREEN);
+  }
+  // Always name what a hold does -- this is the only affordance for it.
+  if (mode == MODE_RAIL) {
+    snprintf(foot, sizeof foot, "next %ds  hold=sky", nextRefresh);
+  } else {
+    snprintf(foot, sizeof foot, "%dkm c%d  hold=rail", RADII[radiusIdx], skyCredits);
+  }
+  at(0, 72, foot, 0x7BEF);
+}
+
+static void drawSky() {
+  tft.fillScreen(ST77XX_BLACK);
+
+  at(0, 0, "SKY", ST77XX_YELLOW);
+  char hdr[24];
+  snprintf(hdr, sizeof hdr, "%d km overhead", RADII[radiusIdx]);
+  at(4, 0, hdr, ST77XX_WHITE);
+  snprintf(hdr, sizeof hdr, "%02d", acCount);
+  at(24, 0, hdr, ST77XX_CYAN);
+  tft.drawFastHLine(0, 10, 160, ST77XX_BLUE);
+
+  if (!haveBoard) {
+    at(0, 30, lastError[0] ? lastError : "fetching...", 0x7BEF);
+  } else if (acCount == 0) {
+    at(0, 30, "empty sky", 0x7BEF);
+  } else {
+    // 0-7 callsign | 9-13 level | 15-19 speed | 21-23 track
+    for (int i = 0; i < acCount && i < N_DEP; i++) {
+      int y = 14 + i * 11;
+      at(0,  y, acs[i].cs, ST77XX_WHITE);
+      at(9,  y, acs[i].fl, ST77XX_GREEN);
+      at(15, y, acs[i].kt, ST77XX_ORANGE);
+      at(21, y, acs[i].tr, ST77XX_CYAN);
+    }
+  }
+
+  tft.drawFastHLine(0, 60, 160, ST77XX_BLUE);
+  drawFooter();
+}
+
+static void drawRail() {
   tft.fillScreen(ST77XX_BLACK);
 
   // header
@@ -156,18 +240,12 @@ static void draw() {
 
   // footer
   tft.drawFastHLine(0, 60, 160, ST77XX_BLUE);
-  char foot[32];
-  if (lastError[0]) {
-    at(0, 64, lastError, ST77XX_RED);
-  } else if (boardStale) {
-    snprintf(foot, sizeof foot, "STALE %ds old", boardAge);
-    at(0, 64, foot, ST77XX_MAGENTA);
-  } else {
-    snprintf(foot, sizeof foot, "%s  +%ds", boardAt, boardAge);
-    at(0, 64, foot, ST77XX_GREEN);
-  }
-  snprintf(foot, sizeof foot, "next %ds  press=refresh", nextRefresh);
-  at(0, 72, foot, 0x7BEF);
+  drawFooter();
+}
+
+static void draw() {
+  if (mode == MODE_SKY) drawSky();
+  else                  drawRail();
 }
 
 static void lamp(uint8_t r, uint8_t g, uint8_t b) { neopixelWrite(RGB_LED, r, g, b); }
@@ -260,9 +338,41 @@ static bool fetchBoard() {
   return true;
 }
 
+static bool fetchSky() {
+  char path[48];
+  snprintf(path, sizeof path, "/sky?r=%d&n=%d", RADII[radiusIdx], N_DEP);
+
+  JsonDocument doc;
+  if (!httpGet(path, doc)) return false;
+
+  strncpy(boardAt, doc["at"] | "--:--:--", sizeof boardAt - 1);
+  boardAt[sizeof boardAt - 1] = 0;
+  boardAge = doc["age"] | 0;
+  boardStale = doc["stale"] | false;
+  nextRefresh = doc["next_refresh"] | 240;
+  if (nextRefresh < 30) nextRefresh = 30;
+  skyCredits = doc["credits"] | -1;
+
+  acCount = 0;
+  for (JsonObject a : doc["ac"].as<JsonArray>()) {
+    if (acCount >= N_DEP) break;
+    Ac &x = acs[acCount];
+    strncpy(x.cs, a["cs"] | "", sizeof x.cs - 1); x.cs[sizeof x.cs - 1] = 0;
+    strncpy(x.fl, a["fl"] | "", sizeof x.fl - 1); x.fl[sizeof x.fl - 1] = 0;
+    strncpy(x.kt, a["kt"] | "", sizeof x.kt - 1); x.kt[sizeof x.kt - 1] = 0;
+    strncpy(x.tr, a["tr"] | "", sizeof x.tr - 1); x.tr[sizeof x.tr - 1] = 0;
+    acCount++;
+  }
+  haveBoard = true;
+  Serial.printf("[SKY %dkm] %d aircraft  credits=%d%s\n",
+                RADII[radiusIdx], acCount, skyCredits,
+                boardStale ? "  STALE" : "");
+  return true;
+}
+
 static void refresh() {
   lamp(0, 0, 12);                   // blue while fetching
-  bool ok = fetchBoard();
+  bool ok = (mode == MODE_SKY) ? fetchSky() : fetchBoard();
   draw();
   if (!ok)             lamp(12, 0, 0);    // red    -- error, showing last good
   else if (boardStale) lamp(12, 0, 12);   // magenta-- stale fallback
@@ -300,6 +410,7 @@ void setup() {
   Serial.println("\n##### AX22 DEPARTURE BOARD (LIVE) #####");
   Serial.printf("server : http://%s:%d\n", BOARD_HOST, BOARD_PORT);
   Serial.printf("asking : w=%d n=%d\n", COL_W, N_DEP);
+  Serial.println("short press = refresh | hold 600ms = rail <-> sky");
   Serial.println("no API credentials on this device; the Mac holds them.");
   Serial.println("#######################################");
 
@@ -354,8 +465,17 @@ void loop() {
   if (a >= 4 || a <= -4) {
     int steps = a / 4;
     noInterrupts(); qAccum -= steps * 4; interrupts();
-    idx = (idx + steps) % ringCount;
-    if (idx < 0) idx += ringCount;
+
+    if (mode == MODE_SKY) {
+      // The knob keeps a job in sky mode: it walks the radius set. Clamped
+      // rather than wrapped, so spinning hard does not jump 160km -> 20km.
+      radiusIdx += steps;
+      if (radiusIdx < 0) radiusIdx = 0;
+      if (radiusIdx >= N_RADII) radiusIdx = N_RADII - 1;
+    } else {
+      idx = (idx + steps) % ringCount;
+      if (idx < 0) idx += ringCount;
+    }
 
     // Redraw the header immediately so the knob feels live, but hold the
     // fetch until it settles -- otherwise spinning across the ring would fire
@@ -367,7 +487,8 @@ void loop() {
     draw();
     turnedAt = millis();
     dirty = true;
-    Serial.printf("[%02d/%d] %s\n", idx + 1, ringCount, ring[idx].crs);
+    if (mode == MODE_SKY) Serial.printf("[SKY] radius %dkm\n", RADII[radiusIdx]);
+    else Serial.printf("[%02d/%d] %s\n", idx + 1, ringCount, ring[idx].crs);
   }
 
   if (dirty && millis() - turnedAt > SETTLE_MS) {
@@ -376,9 +497,24 @@ void loop() {
     lastFetch = millis();
   }
 
-  if (swPressed) {
-    swPressed = false;
-    Serial.printf("  PRESS -> refresh %s\n", ring[idx].crs);
+  if (swLong) {
+    swLong = false;
+    swShort = false;                 // a hold must not also count as a tap
+    mode = (mode == MODE_SKY) ? MODE_RAIL : MODE_SKY;
+    haveBoard = false;
+    depCount = acCount = 0;
+    boardName[0] = 0;
+    lastError[0] = 0;
+    Serial.printf("  HOLD -> %s mode\n", mode == MODE_SKY ? "SKY" : "RAIL");
+    draw();
+    refresh();
+    lastFetch = millis();
+  }
+
+  if (swShort) {
+    swShort = false;
+    Serial.printf("  PRESS -> refresh %s\n",
+                  mode == MODE_SKY ? "sky" : ring[idx].crs);
     refresh();
     lastFetch = millis();
   }
