@@ -379,8 +379,43 @@ static void refresh() {
   else                 lamp(0, 12, 0);    // green  -- fresh
 }
 
+// esp_wifi's reason codes distinguish failures that look identical from the
+// outside: 15 and 202 mean the password was rejected, 201 means the AP was
+// never seen, 203/204 mean it saw us and refused. Without this, a failed join
+// is a guessing game between four very different problems.
+static const char *wifiReason(uint8_t r) {
+  switch (r) {
+    case 1:   return "UNSPECIFIED";
+    case 2:   return "AUTH_EXPIRE";
+    case 4:   return "ASSOC_EXPIRE";
+    case 6:   return "NOT_AUTHED";
+    case 8:   return "ASSOC_LEAVE";
+    case 15:  return "4WAY_HANDSHAKE_TIMEOUT -> wrong password";
+    case 201: return "NO_AP_FOUND";
+    case 202: return "AUTH_FAIL -> wrong password";
+    case 203: return "ASSOC_FAIL";
+    case 204: return "HANDSHAKE_TIMEOUT";
+    case 205: return "CONNECTION_FAIL";
+    default:  return "(see esp_wifi_types.h)";
+  }
+}
+
+static void onWifiEvent(WiFiEvent_t e, WiFiEventInfo_t info) {
+  if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    Serial.printf("wifi: disconnected, reason %u %s\n", r, wifiReason(r));
+  }
+}
+
 static bool connectWifi() {
   WiFi.mode(WIFI_STA);
+  // Must fully stop any in-flight attempt first. Calling begin() while the
+  // station is still connecting is refused outright ("sta is connecting,
+  // cannot set config"), which made every retry after the first a no-op.
+  WiFi.disconnect(true);
+  delay(250);
+  WiFi.setAutoReconnect(false);
+  WiFi.onEvent(onWifiEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.printf("wifi: joining %s", WIFI_SSID);
   uint32_t until = millis() + 20000;
@@ -393,7 +428,8 @@ static bool connectWifi() {
   }
   Serial.println();
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("wifi: FAILED");
+    Serial.printf("wifi: FAILED, status %d (4=WL_CONNECT_FAILED, "
+                  "6=WL_DISCONNECTED, 1=WL_NO_SSID_AVAIL)\n", WiFi.status());
     return false;
   }
   Serial.printf("wifi: %s  rssi %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
