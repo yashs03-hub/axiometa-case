@@ -68,7 +68,10 @@ static const uint32_t LONG_PRESS_MS = 600;  // hold this long to switch mode
 // nearest of these, so sending an unlisted value silently changes the radius.
 static const int RADII[] = { 20, 40, 80, 160 };
 static const int N_RADII = sizeof(RADII) / sizeof(RADII[0]);
-static const uint32_t HTTP_TIMEOUT_MS = 6000;
+// Must clear the server's worst case: an OpenSky fetch (~2s) plus a route
+// batch that spends its whole 3s budget, plus slack. At 6000 the board gave
+// up on perfectly good responses that were merely late.
+static const uint32_t HTTP_TIMEOUT_MS = 12000;
 static const uint32_t SETTLE_MS = 400;      // knob must rest before we fetch
 
 SPIClass tftSPI(FSPI);
@@ -94,7 +97,7 @@ enum Mode { MODE_RAIL, MODE_SKY };
 static Mode mode = MODE_RAIL;
 static int radiusIdx = 1;            // 40 km
 
-struct Ac { char cs[10]; char fl[8]; char kt[8]; char tr[4]; };
+struct Ac { char cs[10]; char rt[10]; char fl[8]; char rng[8]; char vs[2]; };
 static Ac acs[N_DEP];
 static int acCount = 0;
 static int skyCredits = -1;
@@ -184,7 +187,7 @@ static void drawSky() {
 
   at(0, 0, "SKY", ST77XX_YELLOW);
   char hdr[24];
-  snprintf(hdr, sizeof hdr, "%d km overhead", RADII[radiusIdx]);
+  snprintf(hdr, sizeof hdr, "%dkm  cs route km", RADII[radiusIdx]);
   at(4, 0, hdr, ST77XX_WHITE);
   snprintf(hdr, sizeof hdr, "%02d", acCount);
   at(24, 0, hdr, ST77XX_CYAN);
@@ -195,13 +198,18 @@ static void drawSky() {
   } else if (acCount == 0) {
     at(0, 30, "empty sky", 0x7BEF);
   } else {
-    // 0-7 callsign | 9-13 level | 15-19 speed | 21-23 track
+    // 0-6 callsign | 8-14 route | 16-20 level | 22-24 range km | 25 trend
+    //
+    // Range replaced ground speed here. "Is it above me" is the question an
+    // overhead board answers, and speed does not address it; speed is still in
+    // the payload for the simulator, which has room for it.
     for (int i = 0; i < acCount && i < N_DEP; i++) {
       int y = 14 + i * 11;
-      at(0,  y, acs[i].cs, ST77XX_WHITE);
-      at(9,  y, acs[i].fl, ST77XX_GREEN);
-      at(15, y, acs[i].kt, ST77XX_ORANGE);
-      at(21, y, acs[i].tr, ST77XX_CYAN);
+      at(0,  y, acs[i].cs,  ST77XX_WHITE);
+      at(8,  y, acs[i].rt,  ST77XX_YELLOW);
+      at(16, y, acs[i].fl,  ST77XX_GREEN);
+      at(22, y, acs[i].rng, ST77XX_ORANGE);
+      at(25, y, acs[i].vs,  ST77XX_CYAN);
     }
   }
 
@@ -357,10 +365,15 @@ static bool fetchSky() {
   for (JsonObject a : doc["ac"].as<JsonArray>()) {
     if (acCount >= N_DEP) break;
     Ac &x = acs[acCount];
-    strncpy(x.cs, a["cs"] | "", sizeof x.cs - 1); x.cs[sizeof x.cs - 1] = 0;
-    strncpy(x.fl, a["fl"] | "", sizeof x.fl - 1); x.fl[sizeof x.fl - 1] = 0;
-    strncpy(x.kt, a["kt"] | "", sizeof x.kt - 1); x.kt[sizeof x.kt - 1] = 0;
-    strncpy(x.tr, a["tr"] | "", sizeof x.tr - 1); x.tr[sizeof x.tr - 1] = 0;
+    strncpy(x.cs,  a["cs"]  | "", sizeof x.cs  - 1); x.cs[sizeof x.cs - 1]   = 0;
+    strncpy(x.rt,  a["rt"]  | "", sizeof x.rt  - 1); x.rt[sizeof x.rt - 1]   = 0;
+    strncpy(x.fl,  a["fl"]  | "", sizeof x.fl  - 1); x.fl[sizeof x.fl - 1]   = 0;
+    // Range without a unit: "km" is in the header, and the two columns it
+    // would cost are the difference between fitting a route and not.
+    int km = a["km"] | -1;
+    if (km < 0) snprintf(x.rng, sizeof x.rng, "---");
+    else        snprintf(x.rng, sizeof x.rng, "%d", km);
+    strncpy(x.vs,  a["vs"]  | " ", sizeof x.vs  - 1); x.vs[sizeof x.vs - 1]   = 0;
     acCount++;
   }
   haveBoard = true;
